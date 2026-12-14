@@ -1,6 +1,8 @@
 import os
 import sys
 
+BIT = [1 << i for i in range(64)]
+
 
 def mcq_mis(k, adj, cand):
     """Maximum independent set size in the subgraph induced by cand.
@@ -9,31 +11,29 @@ def mcq_mis(k, adj, cand):
     greedy colouring of the complement (each colour class is a clique of
     the original graph, so the colour count bounds any independent set)
     gives the pruning bound, vertices are branched in reverse colour order.
+    Vertices arrive renumbered by ascending degree, so the colouring meets
+    high-complement-degree vertices first and its classes stay tight.
     """
     full = (1 << k) - 1
-    comp = [full & ~adj[v] & ~(1 << v) for v in range(k)]
-    # greedy independent set (smallest degree first) as the incumbent
-    c = cand
+    comp = [full & ~adj[v] for v in range(k)]  # complement neighbours + v itself
+    # greedy independent set in renumbered (ascending-degree) order
+    blocked = 0
     best = 0
-    while c:
-        m = c
-        bv = -1
-        bd = 99
-        while m:
-            b = m & -m
-            v = b.bit_length() - 1
-            m ^= b
-            d = (adj[v] & c).bit_count()
-            if d < bd:
-                bd = d
-                bv = v
-        best += 1
-        c &= ~((1 << bv) | adj[bv])
+    m = cand
+    while m:
+        b = m & -m
+        v = b.bit_length() - 1
+        m ^= b
+        if not blocked & b:
+            best += 1
+            blocked |= b | adj[v]
 
     def expand(P, depth):
         nonlocal best
         verts = []
         colors = []
+        va = verts.append
+        ca = colors.append
         p = P
         color = 0
         while p:
@@ -42,21 +42,20 @@ def mcq_mis(k, adj, cand):
             while avail:
                 b = avail & -avail
                 v = b.bit_length() - 1
-                verts.append(v)
-                colors.append(color)
+                va(v)
+                ca(color)
                 p &= ~b
-                avail &= ~b
                 avail &= ~comp[v]
         for i in range(len(verts) - 1, -1, -1):
             if depth + colors[i] <= best:
                 return
             v = verts[i]
-            new_p = P & comp[v]
+            new_p = P & comp[v] & ~BIT[v]
             if new_p:
                 expand(new_p, depth + 1)
             elif depth + 1 > best:
                 best = depth + 1
-            P &= ~(1 << v)
+            P &= ~BIT[v]
 
     if cand:
         expand(cand, 0)
@@ -71,7 +70,7 @@ def bipartite_mis(k, adj, cand):
     """
     color = [-1] * k
     for s in range(k):
-        if not (cand >> s) & 1 or color[s] >= 0:
+        if not cand & BIT[s] or color[s] >= 0:
             continue
         color[s] = 0
         stack = [s]
@@ -106,7 +105,7 @@ def bipartite_mis(k, adj, cand):
 
     matching = 0
     for u in range(k):
-        if (cand >> u) & 1 and color[u] == 0:
+        if cand & BIT[u] and color[u] == 0:
             if try_k(u, [False] * k):
                 matching += 1
     return cand.bit_count() - matching
@@ -118,17 +117,17 @@ def component_mis(k, adj):
     # Leaf reduction with a degree queue: a vertex of degree <= 1 can
     # always join some maximum independent set; take it and drop its
     # (at most one) neighbour.  This collapses trees and trims cores.
-    deg = [adj[v].bit_count() for v in range(k)]
+    deg = [a.bit_count() for a in adj]
     queue = [v for v in range(k) if deg[v] <= 1]
     taken = 0
     qi = 0
     while qi < len(queue):
         v = queue[qi]
         qi += 1
-        if not (cand >> v) & 1 or deg[v] > 1:
+        if not cand & BIT[v] or deg[v] > 1:
             continue
         taken += 1
-        drop = (1 << v) | (adj[v] & cand)
+        drop = BIT[v] | (adj[v] & cand)
         cand &= ~drop
         m = drop
         while m:
@@ -145,18 +144,69 @@ def component_mis(k, adj):
                     queue.append(w)
     if not cand:
         return taken
+    # Domination: if the closed neighbourhood of u sits inside that of v,
+    # some maximum independent set excludes v, so v can leave the core.
+    # Only near-universal vertices are tested as the dominated side --
+    # that is where this fires (wheel hubs, complements of trees) and it
+    # keeps the scan off ordinary cores.
+    core_n = cand.bit_count()
+    cand_v = [v for v in range(k) if cand & BIT[v] and deg[v] >= core_n - 3]
+    if 0 < len(cand_v) <= 3:
+        closed = {v: (adj[v] & cand) | BIT[v] for v in range(k) if cand & BIT[v]}
+        for v in cand_v:
+            if not cand & BIT[v]:
+                continue
+            cv = closed[v]
+            for u, cu in closed.items():
+                if u != v and cand & BIT[u] and cu | cv == cv and (cu != cv or u < v):
+                    cand &= ~BIT[v]
+                    break
+        if not cand:
+            return taken
     # Sparse cores are often bipartite (grids, crowns, random bipartite):
     # Koenig matching settles those without search.  Dense cores go
     # straight to the colouring-bound search, where a bipartiteness scan
-    # would only add overhead.
+    # would only add overhead.  deg[] still holds core degrees here.
     core = cand.bit_count()
     edges2 = 0
+    maxdeg = 0
     m = cand
     while m:
         b = m & -m
-        edges2 += (adj[b.bit_length() - 1] & cand).bit_count()
+        d = (adj[b.bit_length() - 1] & cand).bit_count()
+        edges2 += d
+        if d > maxdeg:
+            maxdeg = d
         m ^= b
-    if edges2 <= 10 * core:
+    if maxdeg <= 2:
+        # disjoint paths and cycles: ceil(L/2) / floor(L/2) per piece
+        total = taken
+        rest = cand
+        while rest:
+            lsb = rest & -rest
+            comp = lsb
+            frontier = lsb
+            while frontier:
+                nxt = 0
+                f = frontier
+                while f:
+                    b = f & -f
+                    nxt |= adj[b.bit_length() - 1]
+                    f ^= b
+                frontier = nxt & rest & ~comp
+                comp |= frontier
+            rest &= ~comp
+            length = comp.bit_count()
+            # a cycle piece has as many edges as vertices
+            piece_edges = 0
+            mm = comp
+            while mm:
+                b = mm & -mm
+                piece_edges += (adj[b.bit_length() - 1] & comp).bit_count()
+                mm ^= b
+            total += length // 2 if piece_edges == 2 * length else (length + 1) // 2
+        return total
+    if edges2 <= 8 * core:
         r = bipartite_mis(k, adj, cand)
         if r >= 0:
             return taken + r
@@ -164,14 +214,29 @@ def component_mis(k, adj):
 
 
 def cover_size(n, adj):
-    active = 0
-    for v in range(n):
-        if adj[v]:
-            active |= 1 << v
-    if not active:
+    verts = [v for v in range(n) if adj[v]]
+    if not verts:
         return 0
+    # Renumber active vertices by ascending degree (see mcq_mis), then
+    # solve each connected component apart.
+    deg = [a.bit_count() for a in adj]
+    verts.sort(key=deg.__getitem__)
+    k = len(verts)
+    if k == n and verts == list(range(k)):
+        radj = adj
+    else:
+        pos = {v: i for i, v in enumerate(verts)}
+        radj = []
+        for v in verts:
+            mask = 0
+            mm = adj[v]
+            while mm:
+                b = mm & -mm
+                mask |= BIT[pos[b.bit_length() - 1]]
+                mm ^= b
+            radj.append(mask)
     total_mis = 0
-    rest = active
+    rest = (1 << k) - 1
     while rest:
         lsb = rest & -rest
         comp = lsb
@@ -181,34 +246,32 @@ def cover_size(n, adj):
             f = frontier
             while f:
                 b = f & -f
-                nxt |= adj[b.bit_length() - 1]
+                nxt |= radj[b.bit_length() - 1]
                 f ^= b
             frontier = nxt & rest & ~comp
             comp |= frontier
         rest &= ~comp
-        verts = []
-        m = comp
-        while m:
-            b = m & -m
-            verts.append(b.bit_length() - 1)
-            m ^= b
-        k = len(verts)
-        # Renumber by ascending degree: the colouring bound in mcq_mis
-        # then meets high-complement-degree vertices first, which makes
-        # its greedy colour classes (cliques here) far tighter.
-        verts.sort(key=lambda v: adj[v].bit_count())
-        pos = {v: i for i, v in enumerate(verts)}
-        sub = []
-        for v in verts:
-            mask = 0
-            mm = adj[v] & comp
-            while mm:
-                b = mm & -mm
-                mask |= 1 << pos[b.bit_length() - 1]
-                mm ^= b
-            sub.append(mask)
-        total_mis += component_mis(k, sub)
-    return active.bit_count() - total_mis
+        if comp == (1 << k) - 1:
+            total_mis += component_mis(k, radj)
+        else:
+            cverts = []
+            m = comp
+            while m:
+                b = m & -m
+                cverts.append(b.bit_length() - 1)
+                m ^= b
+            cpos = {v: i for i, v in enumerate(cverts)}
+            sub = []
+            for v in cverts:
+                mask = 0
+                mm = radj[v] & comp
+                while mm:
+                    b = mm & -mm
+                    mask |= BIT[cpos[b.bit_length() - 1]]
+                    mm ^= b
+                sub.append(mask)
+            total_mis += component_mis(len(cverts), sub)
+    return k - total_mis
 
 
 def solve(data):
@@ -218,17 +281,17 @@ def solve(data):
     t = nums[0]
     i = 1
     out = []
+    bit = BIT
     for _ in range(t):
         n = nums[i]
         m = nums[i + 1]
         i += 2
         adj = [0] * n
-        for _ in range(m):
-            u = nums[i]
-            v = nums[i + 1]
-            i += 2
-            adj[u] |= 1 << v
-            adj[v] |= 1 << u
+        seg = nums[i:i + 2 * m]
+        i += 2 * m
+        for u, v in zip(seg[0::2], seg[1::2]):
+            adj[u] |= bit[v]
+            adj[v] |= bit[u]
         out.append(str(cover_size(n, adj)))
     return ("\n".join(out) + "\n").encode()
 
